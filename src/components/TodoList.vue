@@ -1,11 +1,10 @@
 <template>
   <a-card class="todo-list" title="할 일 목록">
-    <a-spin v-if="!authReady" />
+    <a-spin v-if="!session.ready" />
 
-    <div v-else-if="!user" class="login-box">
+    <div v-else-if="!session.user" class="login-box">
       <p>Google 계정으로 로그인하면 할 일이 클라우드에 저장되고,<br>다른 기기에서도 똑같이 볼 수 있어요.</p>
       <a-button type="primary" @click="login">Google로 로그인</a-button>
-      <a-alert v-if="authError" type="error" :message="authError" show-icon style="margin-top: 12px;" />
     </div>
 
     <div v-else>
@@ -26,7 +25,7 @@
         <a-button type="primary" @click="addTodo">추가</a-button>
       </a-form>
 
-      <a-alert v-if="todoError" type="error" :message="todoError" show-icon style="margin: 12px 0;" />
+      <a-alert v-if="errorText" type="error" :message="errorText" show-icon style="margin: 12px 0;" />
 
       <a-radio-group
         v-if="todos.length > 0"
@@ -41,9 +40,9 @@
         <a-radio-button value="overdue">기한 지남 {{ overdueCount }}</a-radio-button>
       </a-radio-group>
 
-      <a-spin v-if="loadingTodos" />
-      <a-empty v-else-if="todos.length === 0" description="아직 할 일이 없어요." />
-      <a-empty v-else-if="visibleTodos.length === 0" description="조건에 맞는 할 일이 없어요." />
+      <a-spin v-if="loading" />
+      <a-empty v-else-if="todos.length === 0 && !loadError" description="아직 할 일이 없어요." />
+      <a-empty v-else-if="visibleTodos.length === 0 && todos.length > 0" description="조건에 맞는 할 일이 없어요." />
 
       <draggable
         v-else
@@ -62,11 +61,11 @@
             <a-checkbox class="todo-check" :checked="todo.done" @change="toggleDone(todo)">
               <span :class="{ done: todo.done }">{{ todo.text }}</span>
             </a-checkbox>
-            <span v-if="dueStatus(todo, today) === 'overdue'" class="due-tag overdue">기한 지남</span>
-            <span v-else-if="dueStatus(todo, today) === 'today'" class="due-tag today">오늘 마감</span>
+            <span v-if="dueStatus(todo) === 'overdue'" class="due-tag overdue">기한 지남</span>
+            <span v-else-if="dueStatus(todo) === 'today'" class="due-tag today">오늘 마감</span>
             <a-date-picker
               class="due-picker"
-              :class="dueStatus(todo, today)"
+              :class="dueStatus(todo)"
               size="small"
               value-format="YYYY-MM-DD"
               placeholder="마감일"
@@ -89,44 +88,40 @@
 <script>
 import draggable from 'vuedraggable'
 import {
-  auth,
   db,
-  googleProvider,
-  signInWithPopup,
-  onAuthStateChanged,
   collection,
-  query,
-  where,
-  onSnapshot,
   addDoc,
   updateDoc,
   deleteDoc,
   doc,
   serverTimestamp
 } from '../firebase'
-import { todayString, dueStatus } from '../utils/due'
+import { session, login } from '../session'
+import { useMyTodos } from '../live'
+import { useSave } from '../save'
+import { dueStatus } from '../utils/due'
+import { describeError } from '../utils/errors'
+import { inOrder, saveOrder, topPosition } from '../utils/order'
 
 export default {
   name: 'TodoList',
   components: { draggable },
+  setup() {
+    const { data: todos, loading, error: loadError } = useMyTodos()
+    return { session, login, dueStatus, todos, loading, loadError, ...useSave() }
+  },
   data() {
     return {
-      authReady: false,
-      authError: '',
-      user: null,
       newTodoText: '',
       newDueDate: null,
-      filter: 'all',
-      today: todayString(),
-      todos: [],
-      todoError: '',
-      loadingTodos: false,
-      unsubscribeAuth: null,
-      unsubscribeTodos: null,
-      todayTimer: null
+      filter: 'all'
     }
   },
   computed: {
+    errorText() {
+      const err = this.saveError || this.loadError
+      return err ? describeError(err) : ''
+    },
     remainingCount() {
       return this.todos.filter(todo => !todo.done).length
     },
@@ -134,161 +129,56 @@ export default {
       return this.todos.filter(todo => todo.done).length
     },
     overdueCount() {
-      return this.todos.filter(todo => dueStatus(todo, this.today) === 'overdue').length
+      return this.todos.filter(todo => dueStatus(todo) === 'overdue').length
     },
     visibleTodos: {
       get() {
-        return this.sortedTodos.filter(todo => this.matchesFilter(todo))
+        return inOrder(this.todos).filter(todo => this.matchesFilter(todo))
       },
       set(newList) {
         // Dragging is disabled outside the "all" view, so a reorder always carries the full list.
-        if (this.filter === 'all') this.sortedTodos = newList
-      }
-    },
-    sortedTodos: {
-      get() {
-        return [...this.todos].sort((a, b) => this.orderValue(a) - this.orderValue(b))
-      },
-      set(newList) {
-        this.todos = newList
-        this.persistOrder(newList)
+        this.save(saveOrder('todos', newList))
+        this.todos = newList.map((todo, index) => ({ ...todo, order: index }))
       }
     }
   },
-  mounted() {
-    this.unsubscribeAuth = onAuthStateChanged(auth, (user) => {
-      this.authReady = true
-      this.user = user
-      this.subscribeTodos()
-    })
-    // Keep "today" fresh if the page stays open past midnight.
-    this.todayTimer = setInterval(() => { this.today = todayString() }, 60000)
-  },
-  beforeUnmount() {
-    if (this.unsubscribeAuth) this.unsubscribeAuth()
-    if (this.unsubscribeTodos) this.unsubscribeTodos()
-    if (this.todayTimer) clearInterval(this.todayTimer)
-  },
   methods: {
-    dueStatus,
     matchesFilter(todo) {
       if (this.filter === 'active') return !todo.done
       if (this.filter === 'done') return !!todo.done
-      if (this.filter === 'overdue') return dueStatus(todo, this.today) === 'overdue'
+      if (this.filter === 'overdue') return dueStatus(todo) === 'overdue'
       return true
-    },
-    async setDueDate(todo, value) {
-      this.todoError = ''
-      try {
-        await updateDoc(doc(db, 'todos', todo.id), { dueDate: value || null })
-      } catch (err) {
-        this.todoError = this.describeFirestoreError(err)
-      }
-    },
-    orderValue(todo) {
-      if (typeof todo.order === 'number') return todo.order
-      return todo.createdAt ? todo.createdAt.toMillis() : 0
-    },
-    async login() {
-      this.authError = ''
-      try {
-        await signInWithPopup(auth, googleProvider)
-      } catch (err) {
-        // Closing the popup is not an error worth showing.
-        if (err && (err.code === 'auth/popup-closed-by-user' || err.code === 'auth/cancelled-popup-request')) return
-        this.authError = '로그인에 실패했어요: ' + err.message
-      }
-    },
-    subscribeTodos() {
-      if (this.unsubscribeTodos) {
-        this.unsubscribeTodos()
-        this.unsubscribeTodos = null
-      }
-      this.todos = []
-      if (!this.user) return
-
-      this.loadingTodos = true
-      this.todoError = ''
-      // No orderBy here: ordering is done client-side (sortedTodos) so
-      // existing docs without an `order` field (pre-dating drag reorder)
-      // still show up instead of being silently excluded by the query.
-      const todosQuery = query(
-        collection(db, 'todos'),
-        where('uid', '==', this.user.uid)
-      )
-      this.unsubscribeTodos = onSnapshot(todosQuery, (snapshot) => {
-        this.todos = snapshot.docs.map(d => ({ id: d.id, ...d.data() }))
-        this.loadingTodos = false
-      }, (err) => {
-        this.loadingTodos = false
-        this.todoError = this.describeFirestoreError(err)
-      })
     },
     async addTodo() {
       const text = this.newTodoText.trim()
-      if (!text || !this.user) return
+      if (!text) return
       const dueDate = this.newDueDate || null
       // A new todo that the current tab would hide (e.g. "완료") would look like it vanished.
       if (!this.matchesFilter({ done: false, dueDate })) this.filter = 'all'
       this.newTodoText = ''
       this.newDueDate = null
-      this.todoError = ''
-      const minOrder = this.todos.length > 0
-        ? Math.min(...this.todos.map(todo => this.orderValue(todo)))
-        : 0
-      try {
-        await addDoc(collection(db, 'todos'), {
-          uid: this.user.uid,
-          text,
-          done: false,
-          dueDate,
-          order: minOrder - 1,
-          createdAt: serverTimestamp()
-        })
-      } catch (err) {
-        this.todoError = this.describeFirestoreError(err)
-        // Give the text back so a failed save doesn't lose what was typed.
-        if (!this.newTodoText) {
-          this.newTodoText = text
-          this.newDueDate = dueDate
-        }
+      const saved = await this.save(addDoc(collection(db, 'todos'), {
+        uid: session.user.uid,
+        text,
+        done: false,
+        dueDate,
+        order: topPosition(this.todos),
+        createdAt: serverTimestamp()
+      }))
+      // Give the text back so a failed save doesn't lose what was typed.
+      if (!saved && !this.newTodoText) {
+        this.newTodoText = text
+        this.newDueDate = dueDate
       }
     },
-    async toggleDone(todo) {
-      this.todoError = ''
-      try {
-        await updateDoc(doc(db, 'todos', todo.id), { done: !todo.done })
-      } catch (err) {
-        this.todoError = this.describeFirestoreError(err)
-      }
+    toggleDone(todo) {
+      this.save(updateDoc(doc(db, 'todos', todo.id), { done: !todo.done }))
     },
-    async removeTodo(todo) {
-      this.todoError = ''
-      try {
-        await deleteDoc(doc(db, 'todos', todo.id))
-      } catch (err) {
-        this.todoError = this.describeFirestoreError(err)
-      }
+    setDueDate(todo, value) {
+      this.save(updateDoc(doc(db, 'todos', todo.id), { dueDate: value || null }))
     },
-    async persistOrder(newList) {
-      this.todoError = ''
-      try {
-        // Only write the todos whose position actually changed.
-        await Promise.all(
-          newList
-            .map((todo, index) => ({ todo, index }))
-            .filter(({ todo, index }) => todo.order !== index)
-            .map(({ todo, index }) => updateDoc(doc(db, 'todos', todo.id), { order: index }))
-        )
-      } catch (err) {
-        this.todoError = this.describeFirestoreError(err)
-      }
-    },
-    describeFirestoreError(err) {
-      if (err && err.code === 'permission-denied') {
-        return '저장/조회 권한이 없어요. Firebase 콘솔 → Firestore Database → 규칙에 firestore.rules 내용이 게시되어 있는지 확인해주세요.'
-      }
-      return '문제가 발생했어요: ' + (err && err.message ? err.message : String(err))
+    removeTodo(todo) {
+      this.save(deleteDoc(doc(db, 'todos', todo.id)))
     }
   }
 }

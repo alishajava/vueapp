@@ -1,8 +1,8 @@
 <template>
   <a-card class="todo-stats" title="할 일 통계">
-    <a-spin v-if="!authReady" />
-    <a-empty v-else-if="!user" description="로그인하면 통계를 볼 수 있어요." />
-    <a-alert v-else-if="statsError" type="error" :message="statsError" show-icon />
+    <a-empty v-if="session.ready && !session.user" description="로그인하면 통계를 볼 수 있어요." />
+    <a-skeleton v-else-if="!session.ready || loading" active :title="false" :paragraph="{ rows: 6 }" />
+    <a-alert v-else-if="error" type="error" :message="describeError(error)" show-icon />
     <a-empty v-else-if="todos.length === 0" description="아직 통계를 낼 데이터가 없어요. 할 일을 추가해보세요." />
 
     <div v-else class="charts">
@@ -39,30 +39,22 @@ import {
   Tooltip,
   Legend
 } from 'chart.js'
-import {
-  auth,
-  db,
-  onAuthStateChanged,
-  collection,
-  query,
-  where,
-  onSnapshot
-} from '../firebase'
+import { session } from '../session'
+import { useMyTodos } from '../live'
 import { localDateString } from '../utils/due'
+import { describeError } from '../utils/errors'
 
 ChartJS.register(ArcElement, BarElement, CategoryScale, LinearScale, Tooltip, Legend)
 
 export default {
   name: 'TodoStats',
   components: { Doughnut, Bar },
+  setup() {
+    const { data: todos, loading, error } = useMyTodos()
+    return { session, describeError, todos, loading, error }
+  },
   data() {
     return {
-      authReady: false,
-      user: null,
-      todos: [],
-      statsError: '',
-      unsubscribeAuth: null,
-      unsubscribeTodos: null,
       doughnutOptions: { responsive: true, maintainAspectRatio: false },
       barOptions: {
         responsive: true,
@@ -95,7 +87,7 @@ export default {
       const counts = {}
       this.todos.forEach(todo => {
         if (!todo.createdAt) return
-        const day = localDateString(todo.createdAt.toDate())
+        const day = localDateString(todo.createdAt)
         counts[day] = (counts[day] || 0) + 1
       })
       const labels = Object.keys(counts).sort()
@@ -114,7 +106,7 @@ export default {
       const remainingCounts = {}
       this.todos.forEach(todo => {
         if (!todo.createdAt) return
-        const day = localDateString(todo.createdAt.toDate())
+        const day = localDateString(todo.createdAt)
         const bucket = todo.done ? doneCounts : remainingCounts
         bucket[day] = (bucket[day] || 0) + 1
       })
@@ -126,39 +118,6 @@ export default {
           { label: '미완료', data: labels.map(day => remainingCounts[day] || 0), backgroundColor: '#e0e0e0' }
         ]
       }
-    }
-  },
-  mounted() {
-    this.unsubscribeAuth = onAuthStateChanged(auth, (user) => {
-      this.authReady = true
-      this.user = user
-      this.subscribeTodos()
-    })
-  },
-  beforeUnmount() {
-    if (this.unsubscribeAuth) this.unsubscribeAuth()
-    if (this.unsubscribeTodos) this.unsubscribeTodos()
-  },
-  methods: {
-    subscribeTodos() {
-      if (this.unsubscribeTodos) {
-        this.unsubscribeTodos()
-        this.unsubscribeTodos = null
-      }
-      this.todos = []
-      this.statsError = ''
-      if (!this.user) return
-
-      // No orderBy: the charts sort their own labels, and an orderBy here would need a composite index.
-      const todosQuery = query(
-        collection(db, 'todos'),
-        where('uid', '==', this.user.uid)
-      )
-      this.unsubscribeTodos = onSnapshot(todosQuery, (snapshot) => {
-        this.todos = snapshot.docs.map(d => ({ id: d.id, ...d.data() }))
-      }, (err) => {
-        this.statsError = '통계를 불러오지 못했어요: ' + (err && err.message ? err.message : String(err))
-      })
     }
   }
 }

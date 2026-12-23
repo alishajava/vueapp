@@ -1,22 +1,24 @@
 <template>
   <div class="highlights">
     <a-card class="highlight-card" title="할 일 목록 TOP 3" size="small">
-      <a-spin v-if="!authReady" />
-      <a-empty v-else-if="!user" description="로그인하면 볼 수 있어요." />
+      <a-empty v-if="session.ready && !session.user" description="로그인하면 볼 수 있어요." />
+      <a-skeleton v-else-if="!session.ready || todosLoading" active :title="false" :paragraph="{ rows: 3 }" />
+      <a-alert v-else-if="todosError" type="error" :message="describeError(todosError)" show-icon />
       <a-empty v-else-if="topTodos.length === 0" description="아직 할 일이 없어요." />
       <ul v-else class="mini-list">
         <li v-for="todo in topTodos" :key="todo.id" :class="{ done: todo.done }">
           <span class="dot" :class="{ filled: todo.done }"></span>
           <span class="mini-text">{{ todo.text }}</span>
-          <span v-if="todo.dueDate && !todo.done" class="mini-due" :class="dueStatus(todo, today)">{{ shortDue(todo.dueDate) }}</span>
+          <span v-if="todo.dueDate && !todo.done" class="mini-due" :class="dueStatus(todo)">{{ shortDue(todo.dueDate) }}</span>
         </li>
       </ul>
-      <router-link v-if="user" to="/todos" class="more-link">전체보기 →</router-link>
+      <router-link v-if="session.user" to="/todos" class="more-link">전체보기 →</router-link>
     </a-card>
 
     <a-card class="highlight-card" title="게시판 TOP 3" size="small">
-      <a-spin v-if="!authReady" />
-      <a-empty v-else-if="!user" description="로그인하면 볼 수 있어요." />
+      <a-empty v-if="session.ready && !session.user" description="로그인하면 볼 수 있어요." />
+      <a-skeleton v-else-if="!session.ready || postsLoading" active :title="false" :paragraph="{ rows: 3 }" />
+      <a-alert v-else-if="postsError" type="error" :message="describeError(postsError)" show-icon />
       <a-empty v-else-if="topPosts.length === 0" description="아직 게시글이 없어요." />
       <ul v-else class="mini-list">
         <li v-for="post in topPosts" :key="post.id">
@@ -24,99 +26,46 @@
           <span class="mini-author">{{ post.author }}</span>
         </li>
       </ul>
-      <router-link v-if="user" to="/board" class="more-link">전체보기 →</router-link>
+      <router-link v-if="session.user" to="/board" class="more-link">전체보기 →</router-link>
     </a-card>
   </div>
 </template>
 
 <script>
-import {
-  auth,
-  db,
-  onAuthStateChanged,
-  collection,
-  query,
-  where,
-  onSnapshot
-} from '../firebase'
-import { todayString, dueStatus } from '../utils/due'
+import { session } from '../session'
+import { useMyTodos, usePosts } from '../live'
+import { dueStatus } from '../utils/due'
+import { describeError } from '../utils/errors'
+import { inOrder } from '../utils/order'
 
 export default {
   name: 'HomeHighlights',
-  data() {
+  setup() {
+    const todos = useMyTodos()
+    const posts = usePosts()
     return {
-      today: todayString(),
-      authReady: false,
-      user: null,
-      todos: [],
-      posts: [],
-      unsubscribeAuth: null,
-      unsubscribeTodos: null,
-      unsubscribePosts: null
+      session,
+      dueStatus,
+      describeError,
+      todos: todos.data,
+      todosLoading: todos.loading,
+      todosError: todos.error,
+      posts: posts.data,
+      postsLoading: posts.loading,
+      postsError: posts.error
     }
   },
   computed: {
     topTodos() {
-      return [...this.todos]
-        .sort((a, b) => this.orderValue(a) - this.orderValue(b))
-        .slice(0, 3)
+      return inOrder(this.todos).slice(0, 3)
     },
     topPosts() {
-      return [...this.posts]
-        .sort((a, b) => this.orderValue(a) - this.orderValue(b))
-        .slice(0, 3)
+      return inOrder(this.posts).slice(0, 3)
     }
   },
-  mounted() {
-    this.unsubscribeAuth = onAuthStateChanged(auth, (user) => {
-      this.authReady = true
-      this.user = user
-      this.subscribeTodos()
-      this.subscribePosts()
-    })
-  },
-  beforeUnmount() {
-    if (this.unsubscribeAuth) this.unsubscribeAuth()
-    if (this.unsubscribeTodos) this.unsubscribeTodos()
-    if (this.unsubscribePosts) this.unsubscribePosts()
-  },
   methods: {
-    dueStatus,
     shortDue(dueDate) {
       return dueDate.slice(5).replace('-', '/') + ' 마감'
-    },
-    orderValue(item) {
-      if (typeof item.order === 'number') return item.order
-      return item.createdAt ? item.createdAt.toMillis() : 0
-    },
-    subscribeTodos() {
-      if (this.unsubscribeTodos) {
-        this.unsubscribeTodos()
-        this.unsubscribeTodos = null
-      }
-      this.todos = []
-      if (!this.user) return
-
-      const todosQuery = query(
-        collection(db, 'todos'),
-        where('uid', '==', this.user.uid)
-      )
-      this.unsubscribeTodos = onSnapshot(todosQuery, (snapshot) => {
-        this.todos = snapshot.docs.map(d => ({ id: d.id, ...d.data() }))
-      })
-    },
-    subscribePosts() {
-      if (this.unsubscribePosts) {
-        this.unsubscribePosts()
-        this.unsubscribePosts = null
-      }
-      this.posts = []
-      if (!this.user) return
-
-      const postsQuery = query(collection(db, 'posts'))
-      this.unsubscribePosts = onSnapshot(postsQuery, (snapshot) => {
-        this.posts = snapshot.docs.map(d => ({ id: d.id, ...d.data() }))
-      })
     }
   }
 }

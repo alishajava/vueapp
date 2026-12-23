@@ -2,19 +2,31 @@ rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
+    function isMe(uid) {
+      return request.auth != null && request.auth.uid == uid;
+    }
+    // The name shown on a post or comment has to be the writer's own (see session.js).
+    function myName() {
+      return request.auth.token.get('name', request.auth.token.get('email', '').split('@')[0]);
+    }
+    function changedFields() {
+      return request.resource.data.diff(resource.data).affectedKeys();
+    }
+
     match /todos/{todoId} {
-      allow read, update, delete: if request.auth != null
-        && request.auth.uid == resource.data.uid;
-      allow create: if request.auth != null
-        && request.auth.uid == request.resource.data.uid;
+      allow read, delete: if isMe(resource.data.uid);
+      allow create: if isMe(request.resource.data.uid)
+        && request.resource.data.text is string;
+      // The owner can't change, or a todo could be pushed into someone else's list.
+      allow update: if isMe(resource.data.uid)
+        && request.resource.data.uid == resource.data.uid;
     }
 
     match /posts/{postId} {
-      allow read: if request.auth != null;
-      allow create: if request.auth != null
-        && request.auth.uid == request.resource.data.uid;
-      allow delete: if request.auth != null
-        && request.auth.uid == resource.data.uid;
+      function validText(post) {
+        return post.title is string && post.title.size() > 0 && post.title.size() <= 500
+          && post.content is string && post.content.size() <= 20000;
+      }
       function likesBefore() {
         return resource.data.get('likes', []).toSet();
       }
@@ -24,29 +36,38 @@ service cloud.firestore {
       // True when the only change is the caller adding or removing their
       // own uid in `likes` (nobody can like on someone else's behalf).
       function onlyTogglesOwnLike() {
-        return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes'])
+        return changedFields().hasOnly(['likes'])
           && likesAfter().difference(likesBefore())
             .union(likesBefore().difference(likesAfter()))
             .hasOnly([request.auth.uid]);
       }
 
-      // Owner can change anything; any signed-in user may reorder the
-      // shared board by changing only the `order` field, or toggle their
-      // own like.
+      allow read: if request.auth != null;
+      allow create: if isMe(request.resource.data.uid)
+        && request.resource.data.keys().hasOnly(['uid', 'author', 'title', 'content', 'order', 'createdAt'])
+        && request.resource.data.author == myName()
+        && validText(request.resource.data)
+        && request.resource.data.order is int
+        && request.resource.data.createdAt == request.time;
+      // The writer may edit the text. Anyone signed in may reorder the shared board or toggle their own like.
       allow update: if request.auth != null
-        && (request.auth.uid == resource.data.uid
-          || request.resource.data.diff(resource.data).affectedKeys().hasOnly(['order'])
+        && ((isMe(resource.data.uid)
+            && changedFields().hasOnly(['title', 'content'])
+            && validText(request.resource.data))
+          || (changedFields().hasOnly(['order']) && request.resource.data.order is int)
           || onlyTogglesOwnLike());
+      allow delete: if isMe(resource.data.uid);
 
       match /comments/{commentId} {
         allow read: if request.auth != null;
-        allow create: if request.auth != null
-          && request.auth.uid == request.resource.data.uid
+        allow create: if isMe(request.resource.data.uid)
+          && request.resource.data.keys().hasOnly(['uid', 'author', 'text', 'createdAt'])
+          && request.resource.data.author == myName()
           && request.resource.data.text is string
           && request.resource.data.text.size() > 0
-          && request.resource.data.text.size() <= 500;
-        allow delete: if request.auth != null
-          && request.auth.uid == resource.data.uid;
+          && request.resource.data.text.size() <= 500
+          && request.resource.data.createdAt == request.time;
+        allow delete: if isMe(resource.data.uid);
       }
     }
   }

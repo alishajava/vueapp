@@ -2,19 +2,20 @@
   <a-card class="post-detail">
     <a-button type="link" class="back-link" @click="goBack">← 목록으로</a-button>
 
-    <a-spin v-if="!authReady || loading" />
-    <a-empty v-else-if="!user" description="게시판은 로그인 후 이용할 수 있어요." />
-    <a-empty v-else-if="notFound" description="글을 찾을 수 없어요." />
+    <a-spin v-if="!session.ready || loading" />
+    <a-empty v-else-if="!session.user" description="게시판은 로그인 후 이용할 수 있어요." />
+    <a-alert v-else-if="loadError" type="error" :message="describeError(loadError)" show-icon />
+    <a-empty v-else-if="!post" description="글을 찾을 수 없어요." />
 
-    <template v-else-if="post">
-      <a-alert v-if="boardError" type="error" :message="boardError" show-icon style="margin-bottom: 12px;" />
+    <template v-else>
+      <a-alert v-if="saveError" type="error" :message="describeError(saveError)" show-icon style="margin-bottom: 12px;" />
 
       <template v-if="!editing">
-        <h2 class="title">{{ post.title }}</h2>
-        <div class="meta">{{ post.author }} · {{ createdAtText }}</div>
+        <h2 class="title">{{ post.title || '(제목 없음)' }}</h2>
+        <div class="meta">{{ post.author }} · {{ timeText(post.createdAt) }}</div>
         <p class="post-content">{{ post.content }}</p>
         <div class="actions">
-          <a-button :type="liked ? 'primary' : 'default'" class="like-btn" @click="toggleLike">추천 {{ likeCount }}</a-button>
+          <a-button :type="isLiked(post) ? 'primary' : 'default'" class="like-btn" @click="save(toggleLike(post))">추천 {{ likesOf(post).length }}</a-button>
           <template v-if="isOwn">
             <a-button @click="startEdit">수정</a-button>
             <a-popconfirm title="이 글을 삭제할까요? 되돌릴 수 없어요." ok-text="삭제" cancel-text="취소" @confirm="removePost">
@@ -25,14 +26,15 @@
 
         <section class="comments">
           <h3 class="comments-title">댓글 {{ sortedComments.length }}</h3>
-          <a-alert v-if="commentError" type="error" :message="commentError" show-icon style="margin-bottom: 12px;" />
-          <ul v-if="sortedComments.length > 0" class="comment-list">
+          <a-alert v-if="commentError" type="error" :message="describeError(commentError)" show-icon style="margin-bottom: 12px;" />
+          <a-spin v-if="commentsLoading" />
+          <ul v-else-if="sortedComments.length > 0" class="comment-list">
             <li v-for="c in sortedComments" :key="c.id" class="comment">
               <div class="comment-head">
                 <span class="comment-author">{{ c.author }}</span>
-                <span class="comment-time">{{ commentTime(c) }}</span>
+                <span class="comment-time">{{ timeText(c.createdAt) }}</span>
                 <a-button
-                  v-if="user && c.uid === user.uid"
+                  v-if="c.uid === session.user.uid"
                   type="text"
                   danger
                   size="small"
@@ -43,7 +45,7 @@
               <p class="comment-text">{{ c.text }}</p>
             </li>
           </ul>
-          <p v-else class="comment-empty">아직 댓글이 없어요. 첫 댓글을 남겨보세요.</p>
+          <p v-else-if="!commentError" class="comment-empty">아직 댓글이 없어요. 첫 댓글을 남겨보세요.</p>
           <div class="comment-form">
             <a-textarea v-model:value="newComment" placeholder="댓글을 입력하세요" :rows="2" :maxlength="500" />
             <a-button type="primary" @click="addComment">등록</a-button>
@@ -64,156 +66,89 @@
 </template>
 
 <script>
+import { message } from 'ant-design-vue'
 import {
-  auth,
   db,
-  onAuthStateChanged,
   collection,
   query,
-  onSnapshot,
   addDoc,
   updateDoc,
   deleteDoc,
   doc,
-  serverTimestamp,
-  arrayUnion,
-  arrayRemove
+  serverTimestamp
 } from '../firebase'
+import { session } from '../session'
+import { useLiveDoc, useLiveQuery } from '../live'
+import { useSave } from '../save'
+import { isLiked, likesOf, toggleLike } from '../posts'
+import { describeError } from '../utils/errors'
+import { timeText } from '../utils/time'
 
 export default {
   name: 'PostDetail',
+  props: {
+    id: { type: String, required: true }
+  },
+  setup(props) {
+    const post = useLiveDoc(() => session.user && doc(db, 'posts', props.id))
+    const comments = useLiveQuery(() => session.user && query(collection(db, 'posts', props.id, 'comments')))
+    return {
+      session,
+      describeError,
+      timeText,
+      isLiked,
+      likesOf,
+      toggleLike,
+      post: post.data,
+      loading: post.loading,
+      loadError: post.error,
+      comments: comments.data,
+      commentsLoading: comments.loading,
+      commentError: comments.error,
+      ...useSave()
+    }
+  },
   data() {
     return {
-      authReady: false,
-      user: null,
-      post: null,
-      notFound: false,
-      loading: false,
-      boardError: '',
       editing: false,
       editTitle: '',
       editContent: '',
-      comments: [],
-      newComment: '',
-      commentError: '',
-      unsubscribeAuth: null,
-      unsubscribePost: null,
-      unsubscribeComments: null
+      newComment: ''
     }
   },
   computed: {
     sortedComments() {
-      // Comments still waiting for the server timestamp have no createdAt yet; keep them last.
-      const millis = (c) => (c.createdAt ? c.createdAt.toMillis() : Number.MAX_SAFE_INTEGER)
-      return [...this.comments].sort((a, b) => millis(a) - millis(b))
+      // One that is still being saved has no time yet and belongs at the end.
+      const time = (comment) => (comment.createdAt ? comment.createdAt.getTime() : Number.MAX_SAFE_INTEGER)
+      return [...this.comments].sort((a, b) => time(a) - time(b))
     },
     isOwn() {
-      return !!this.user && !!this.post && this.post.uid === this.user.uid
-    },
-    likeCount() {
-      return this.post && this.post.likes ? this.post.likes.length : 0
-    },
-    liked() {
-      return !!this.user && !!this.post && (this.post.likes || []).includes(this.user.uid)
-    },
-    createdAtText() {
-      return this.post && this.post.createdAt ? this.post.createdAt.toDate().toLocaleString('ko-KR') : ''
+      return this.post.uid === session.user.uid
     }
-  },
-  watch: {
-    // The component is reused when the address changes from one post straight to another.
-    '$route.params.id'(id) {
-      if (!id || this.$route.name !== 'post-detail') return
-      this.editing = false
-      this.newComment = ''
-      this.subscribePost()
-    }
-  },
-  mounted() {
-    this.unsubscribeAuth = onAuthStateChanged(auth, (user) => {
-      this.authReady = true
-      this.user = user
-      this.subscribePost()
-    })
-  },
-  beforeUnmount() {
-    if (this.unsubscribeAuth) this.unsubscribeAuth()
-    if (this.unsubscribePost) this.unsubscribePost()
-    if (this.unsubscribeComments) this.unsubscribeComments()
   },
   methods: {
-    subscribeComments() {
-      if (this.unsubscribeComments) {
-        this.unsubscribeComments()
-        this.unsubscribeComments = null
-      }
-      this.comments = []
-      if (!this.user) return
-
-      const commentsQuery = query(collection(db, 'posts', this.$route.params.id, 'comments'))
-      this.unsubscribeComments = onSnapshot(commentsQuery, (snapshot) => {
-        this.comments = snapshot.docs.map(d => ({ id: d.id, ...d.data() }))
-      }, (err) => {
-        this.commentError = this.describeError(err)
-      })
-    },
-    commentTime(comment) {
-      return comment.createdAt ? comment.createdAt.toDate().toLocaleString('ko-KR') : ''
-    },
     async addComment() {
       const text = this.newComment.trim()
-      if (!text || !this.user) return
-      this.commentError = ''
-      try {
-        await addDoc(collection(db, 'posts', this.post.id, 'comments'), {
-          uid: this.user.uid,
-          author: this.user.displayName || this.user.email,
-          text,
-          createdAt: serverTimestamp()
-        })
-        this.newComment = ''
-      } catch (err) {
-        this.commentError = this.describeError(err)
-      }
+      if (!text) return
+      // Emptied right away, so a double click can't post the same comment twice.
+      this.newComment = ''
+      const saved = await this.save(addDoc(collection(db, 'posts', this.id, 'comments'), {
+        uid: session.user.uid,
+        author: session.user.name,
+        text,
+        createdAt: serverTimestamp()
+      }))
+      if (!saved && !this.newComment) this.newComment = text
     },
-    async removeComment(comment) {
-      this.commentError = ''
-      try {
-        await deleteDoc(doc(db, 'posts', this.post.id, 'comments', comment.id))
-      } catch (err) {
-        this.commentError = this.describeError(err)
-      }
-    },
-    subscribePost() {
-      if (this.unsubscribePost) {
-        this.unsubscribePost()
-        this.unsubscribePost = null
-      }
-      this.post = null
-      this.notFound = false
-      this.subscribeComments()
-      if (!this.user) return
-
-      this.loading = true
-      this.unsubscribePost = onSnapshot(doc(db, 'posts', this.$route.params.id), (snap) => {
-        this.loading = false
-        if (!snap.exists()) {
-          this.notFound = true
-          this.post = null
-          return
-        }
-        this.post = { id: snap.id, ...snap.data() }
-      }, (err) => {
-        this.loading = false
-        this.boardError = this.describeError(err)
-      })
+    removeComment(comment) {
+      this.save(deleteDoc(doc(db, 'posts', this.id, 'comments', comment.id)))
     },
     goBack() {
       this.$router.push('/board')
     },
     startEdit() {
-      this.editTitle = this.post.title
-      this.editContent = this.post.content
+      this.editTitle = this.post.title || ''
+      this.editContent = this.post.content || ''
       this.editing = true
     },
     cancelEdit() {
@@ -221,41 +156,19 @@ export default {
     },
     async saveEdit() {
       const title = this.editTitle.trim()
-      const content = this.editContent.trim()
       if (!title) return
-      this.boardError = ''
-      try {
-        await updateDoc(doc(db, 'posts', this.post.id), { title, content })
-        this.editing = false
-      } catch (err) {
-        this.boardError = this.describeError(err)
-      }
-    },
-    async toggleLike() {
-      if (!this.user) return
-      this.boardError = ''
-      try {
-        await updateDoc(doc(db, 'posts', this.post.id), {
-          likes: this.liked ? arrayRemove(this.user.uid) : arrayUnion(this.user.uid)
-        })
-      } catch (err) {
-        this.boardError = this.describeError(err)
-      }
+      this.editing = false
+      const saved = await this.save(updateDoc(doc(db, 'posts', this.id), { title, content: this.editContent.trim() }))
+      if (!saved) this.editing = true
     },
     async removePost() {
-      this.boardError = ''
+      // Leave first: this page would otherwise flash "글을 찾을 수 없어요" while the post disappears.
+      this.$router.push('/board')
       try {
-        await deleteDoc(doc(db, 'posts', this.post.id))
-        this.$router.push('/board')
+        await deleteDoc(doc(db, 'posts', this.id))
       } catch (err) {
-        this.boardError = this.describeError(err)
+        message.error(describeError(err))
       }
-    },
-    describeError(err) {
-      if (err && err.code === 'permission-denied') {
-        return '권한이 없어요. Firestore 보안 규칙(firestore.rules)에 posts 컬렉션 규칙이 게시되어 있는지 확인해주세요.'
-      }
-      return '문제가 발생했어요: ' + (err && err.message ? err.message : String(err))
     }
   }
 }

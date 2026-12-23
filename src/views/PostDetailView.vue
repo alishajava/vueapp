@@ -1,6 +1,7 @@
 <template>
   <div>
-    <PostDetail/>
+    <!-- keyed, so going straight from one post to another starts clean -->
+    <PostDetail :key="id" :id="id"/>
   </div>
 </template>
 
@@ -11,6 +12,9 @@ export default {
   name: 'PostDetailOnlyView',
   components: {
     PostDetail
+  },
+  props: {
+    id: { type: String, required: true }
   }
 }
 </script>
