@@ -1,7 +1,7 @@
 <template>
   <a-card class="board" title="게시판">
-    <a-spin v-if="!authReady" />
-    <a-empty v-else-if="!user" description="게시판은 로그인 후 이용할 수 있어요." />
+    <a-spin v-if="!session.ready" />
+    <a-empty v-else-if="!session.user" description="게시판은 로그인 후 이용할 수 있어요." />
 
     <template v-else>
       <div class="post-form">
@@ -11,22 +11,23 @@
           placeholder="내용 (줄바꿈은 Enter, 등록은 Ctrl+Enter)"
           aria-label="내용"
           :auto-size="{ minRows: 2, maxRows: 8 }"
-          @keydown.ctrl.enter.prevent="addPost"
-          @keydown.meta.enter.prevent="addPost"
+          @keydown.enter="addPostByKey"
         />
         <div class="post-form-actions">
           <a-button type="primary" @click="addPost">등록</a-button>
         </div>
       </div>
 
-      <a-alert v-if="boardError" type="error" :message="boardError" show-icon style="margin: 12px 0;" />
+      <a-alert v-if="errorText" type="error" :message="errorText" show-icon style="margin: 12px 0;" />
 
       <div class="grid-wrap">
         <ag-grid-vue
           :style="isNarrow ? 'width: 100%;' : 'width: 100%; height: 520px;'"
           :domLayout="isNarrow ? 'autoHeight' : 'normal'"
           :theme="gridTheme"
-          :rowData="posts"
+          :rowData="sortedPosts"
+          :getRowId="({ data }) => data.id"
+          :loading="loading"
           :columnDefs="columnDefs"
           :defaultColDef="defaultColDef"
           :localeText="localeText"
@@ -48,21 +49,14 @@
 import { AgGridVue } from 'ag-grid-vue3'
 import { ModuleRegistry, AllCommunityModule, themeQuartz } from 'ag-grid-community'
 import { Modal } from 'ant-design-vue'
-import {
-  auth,
-  db,
-  onAuthStateChanged,
-  collection,
-  query,
-  onSnapshot,
-  addDoc,
-  updateDoc,
-  deleteDoc,
-  doc,
-  serverTimestamp,
-  arrayUnion,
-  arrayRemove
-} from '../firebase'
+import { db, collection, addDoc, updateDoc, deleteDoc, doc, serverTimestamp } from '../firebase'
+import { session } from '../session'
+import { usePosts } from '../live'
+import { useSave } from '../save'
+import { isLiked, likesOf, toggleLike } from '../posts'
+import { describeError } from '../utils/errors'
+import { inOrder, saveOrder, topPosition } from '../utils/order'
+import { timeText } from '../utils/time'
 
 ModuleRegistry.registerModules([AllCommunityModule])
 
@@ -89,19 +83,27 @@ const GRID_LOCALE_KO = {
   applyFilter: '적용'
 }
 
+// Saves nothing for an unchanged text or a blank title, so the cell goes back to what it was.
+function setText(field, { required = false } = {}) {
+  return ({ data, newValue }) => {
+    const text = (newValue || '').trim()
+    if (text === data[field] || (required && !text)) return false
+    data[field] = text
+    return true
+  }
+}
+
 export default {
   name: 'PostBoard',
   components: { AgGridVue },
+  setup() {
+    const { data: posts, loading, error: loadError } = usePosts()
+    return { session, posts, loading, loadError, ...useSave() }
+  },
   data() {
     return {
-      authReady: false,
-      user: null,
-      rawPosts: [],
       newTitle: '',
       newContent: '',
-      boardError: '',
-      unsubscribeAuth: null,
-      unsubscribePosts: null,
       gridTheme: themeQuartz,
       defaultColDef: { resizable: true, sortable: true, filter: true },
       localeText: GRID_LOCALE_KO,
@@ -110,23 +112,32 @@ export default {
     }
   },
   computed: {
-    posts() {
-      return [...this.rawPosts].sort((a, b) => this.orderValue(a) - this.orderValue(b))
+    errorText() {
+      const err = this.saveError || this.loadError
+      return err ? describeError(err) : ''
+    },
+    sortedPosts() {
+      return inOrder(this.posts)
     },
     columnDefs() {
-      const isOwn = (params) => !!this.user && params.data.uid === this.user.uid
-      // On touch screens only a handle starts a row drag, so swiping the list scrolls it instead.
-      const titleCol = { field: 'title', headerName: '제목', editable: isOwn, rowDrag: this.isTouch }
+      const isOwn = (params) => !!session.user && params.data.uid === session.user.uid
+      const titleCol = {
+        field: 'title',
+        headerName: '제목',
+        editable: isOwn,
+        valueSetter: setText('title', { required: true }),
+        // On touch screens only a handle starts a row drag, so swiping the list scrolls it instead.
+        rowDrag: this.isTouch
+      }
       const likesCol = {
         headerName: '추천',
         colId: 'likes',
         editable: false,
         filter: false,
-        valueGetter: (params) => (params.data.likes || []).length,
-        cellRenderer: (params) => {
-          const liked = !!this.user && (params.data.likes || []).includes(this.user.uid)
-          return `<button type="button" class="grid-like-btn${liked ? ' liked' : ''}">추천 ${params.value}</button>`
-        }
+        valueGetter: (params) => likesOf(params.data).length,
+        cellRenderer: (params) => (
+          `<button type="button" class="grid-like-btn${isLiked(params.data) ? ' liked' : ''}">추천 ${params.value}</button>`
+        )
       }
       const actionsCol = {
         headerName: '',
@@ -152,6 +163,7 @@ export default {
           field: 'content',
           headerName: '내용',
           editable: isOwn,
+          valueSetter: setText('content'),
           flex: 4,
           cellEditor: 'agLargeTextCellEditor',
           cellEditorPopup: true,
@@ -165,8 +177,8 @@ export default {
           editable: false,
           width: 190,
           filter: 'agDateColumnFilter',
-          valueGetter: (params) => (params.data.createdAt ? params.data.createdAt.toDate() : null),
-          valueFormatter: (params) => (params.value ? params.value.toLocaleString('ko-KR') : '')
+          valueGetter: (params) => params.data.createdAt,
+          valueFormatter: (params) => timeText(params.value)
         },
         { ...likesCol, width: 100 },
         { ...actionsCol, width: 120 }
@@ -183,141 +195,64 @@ export default {
     this.onMediaChange()
     this.mqNarrow.addEventListener('change', this.onMediaChange)
     this.mqTouch.addEventListener('change', this.onMediaChange)
-    this.unsubscribeAuth = onAuthStateChanged(auth, (user) => {
-      this.authReady = true
-      this.user = user
-      this.subscribePosts()
-    })
   },
   beforeUnmount() {
     this.mqNarrow.removeEventListener('change', this.onMediaChange)
     this.mqTouch.removeEventListener('change', this.onMediaChange)
-    if (this.unsubscribeAuth) this.unsubscribeAuth()
-    if (this.unsubscribePosts) this.unsubscribePosts()
   },
   methods: {
-    orderValue(post) {
-      if (typeof post.order === 'number') return post.order
-      return post.createdAt ? post.createdAt.toMillis() : 0
-    },
-    subscribePosts() {
-      if (this.unsubscribePosts) {
-        this.unsubscribePosts()
-        this.unsubscribePosts = null
-      }
-      this.rawPosts = []
-      if (!this.user) return
-
-      // No orderBy here: ordering is done client-side (see `posts`
-      // computed) so posts without an `order` field (pre-dating drag
-      // reorder) still show up instead of being excluded by the query.
-      const postsQuery = query(collection(db, 'posts'))
-      this.unsubscribePosts = onSnapshot(postsQuery, (snapshot) => {
-        this.rawPosts = snapshot.docs.map(d => ({ id: d.id, ...d.data() }))
-      }, (err) => {
-        this.boardError = this.describeError(err)
-      })
+    addPostByKey(event) {
+      if (!event.ctrlKey && !event.metaKey) return
+      event.preventDefault()
+      // While a Hangul syllable is still being composed the browser sends this key twice; wait for the second.
+      if (!event.isComposing) this.addPost()
     },
     async addPost() {
       const title = this.newTitle.trim()
       const content = this.newContent.trim()
-      if (!title || !this.user) return
-      this.boardError = ''
-      const minOrder = this.rawPosts.length > 0
-        ? Math.min(...this.rawPosts.map(post => this.orderValue(post)))
-        : 0
-      try {
-        await addDoc(collection(db, 'posts'), {
-          uid: this.user.uid,
-          author: this.user.displayName || this.user.email,
-          title,
-          content,
-          order: minOrder - 1,
-          createdAt: serverTimestamp()
-        })
-        this.newTitle = ''
-        this.newContent = ''
-      } catch (err) {
-        this.boardError = this.describeError(err)
+      if (!title) return
+      // Emptied right away, so a double click or a second Enter can't post the same thing twice.
+      this.newTitle = ''
+      this.newContent = ''
+      const saved = await this.save(addDoc(collection(db, 'posts'), {
+        uid: session.user.uid,
+        author: session.user.name,
+        title,
+        content,
+        order: topPosition(this.posts),
+        createdAt: serverTimestamp()
+      }))
+      if (!saved && !this.newTitle && !this.newContent) {
+        this.newTitle = title
+        this.newContent = content
       }
     },
-    async onCellValueChanged(event) {
-      if (event.colDef.field !== 'title' && event.colDef.field !== 'content') return
-      if (!this.user || event.data.uid !== this.user.uid) return
-      this.boardError = ''
-      try {
-        await updateDoc(doc(db, 'posts', event.data.id), { [event.colDef.field]: event.newValue })
-      } catch (err) {
-        this.boardError = this.describeError(err)
-      }
+    onCellValueChanged({ data, colDef }) {
+      this.save(updateDoc(doc(db, 'posts', data.id), { [colDef.field]: data[colDef.field] }))
     },
-    async toggleLike(post) {
-      if (!this.user) return
-      const liked = (post.likes || []).includes(this.user.uid)
-      this.boardError = ''
-      try {
-        await updateDoc(doc(db, 'posts', post.id), {
-          likes: liked ? arrayRemove(this.user.uid) : arrayUnion(this.user.uid)
-        })
-      } catch (err) {
-        this.boardError = this.describeError(err)
-      }
+    onCellClicked({ data, event }) {
+      const button = event.target.classList
+      if (button.contains('grid-like-btn')) this.save(toggleLike(data))
+      if (button.contains('grid-view-btn')) this.$router.push(`/board/${data.id}`)
+      if (button.contains('grid-delete-btn')) this.confirmDelete(data)
     },
-    async onCellClicked(event) {
-      if (event.colDef.colId === 'likes') {
-        if (event.event.target.classList.contains('grid-like-btn')) await this.toggleLike(event.data)
-        return
-      }
-      if (event.colDef.colId !== 'actions') return
-      if (event.event.target.classList.contains('grid-view-btn')) {
-        this.$router.push(`/board/${event.data.id}`)
-        return
-      }
-      if (!event.event.target.classList.contains('grid-delete-btn')) return
-      if (!this.user || event.data.uid !== this.user.uid) return
-      const post = event.data
+    confirmDelete(post) {
       Modal.confirm({
         title: '이 글을 삭제할까요?',
         content: `"${post.title}" 글이 삭제되고 되돌릴 수 없어요.`,
         okText: '삭제',
         okType: 'danger',
         cancelText: '취소',
-        onOk: () => this.deletePost(post)
+        onOk: () => { this.save(deleteDoc(doc(db, 'posts', post.id))) }
       })
     },
-    async deletePost(post) {
-      this.boardError = ''
-      try {
-        await deleteDoc(doc(db, 'posts', post.id))
-      } catch (err) {
-        this.boardError = this.describeError(err)
-      }
-    },
-    async onRowDragEnd(event) {
-      const api = event.api
+    onRowDragEnd({ api }) {
       // While the grid is sorted or filtered the rows on screen are not the board order
       // (or not all of it), so saving them would overwrite everyone's order.
       if (api.isAnyFilterPresent() || api.getColumnState().some(col => col.sort)) return
-      const ordered = []
-      api.forEachNodeAfterFilterAndSort(node => ordered.push(node.data))
-      const changed = ordered
-        .map((post, index) => ({ post, index }))
-        .filter(({ post, index }) => post.order !== index)
-      if (changed.length === 0) return
-      this.boardError = ''
-      try {
-        await Promise.all(
-          changed.map(({ post, index }) => updateDoc(doc(db, 'posts', post.id), { order: index }))
-        )
-      } catch (err) {
-        this.boardError = this.describeError(err)
-      }
-    },
-    describeError(err) {
-      if (err && err.code === 'permission-denied') {
-        return '권한이 없어요. Firestore 보안 규칙(firestore.rules)에 posts 컬렉션 규칙이 게시되어 있는지 확인해주세요.'
-      }
-      return '문제가 발생했어요: ' + (err && err.message ? err.message : String(err))
+      const rows = []
+      api.forEachNodeAfterFilterAndSort(node => rows.push(node.data))
+      this.save(saveOrder('posts', rows))
     }
   }
 }

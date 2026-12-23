@@ -20,10 +20,10 @@
     </a-layout-sider>
     <a-layout>
       <div class="top-bar">
-        <template v-if="authReady">
-          <template v-if="user">
-            <a-avatar :src="user.photoURL" :size="28">{{ (user.displayName || user.email || '?')[0] }}</a-avatar>
-            <span class="top-user-name">{{ user.displayName || user.email }}</span>
+        <template v-if="session.ready">
+          <template v-if="session.user">
+            <a-avatar :src="session.user.photoURL" :size="28">{{ session.user.name[0] }}</a-avatar>
+            <span class="top-user-name">{{ session.user.name }}</span>
             <a-button type="link" size="small" class="logout-btn" @click="logout">로그아웃</a-button>
           </template>
           <a-button v-else type="primary" size="small" class="login-btn" @click="login">Google로 로그인</a-button>
@@ -39,13 +39,12 @@
 
 <script>
 import koKR from 'ant-design-vue/es/locale/ko_KR'
-import { message } from 'ant-design-vue'
-import { auth, googleProvider, signInWithPopup, signOut, onAuthStateChanged } from './firebase'
+import { session, login, logout } from './session'
 
 export default {
   name: 'App',
-  data() {
-    return { koKR, authReady: false, user: null, unsubscribeAuth: null }
+  setup() {
+    return { koKR, session, login, logout }
   },
   computed: {
     // Keep "게시판" highlighted on a post's detail page (/board/:id).
@@ -53,34 +52,9 @@ export default {
       return this.$route.path.startsWith('/board') ? '/board' : this.$route.path
     }
   },
-  mounted() {
-    this.unsubscribeAuth = onAuthStateChanged(auth, (user) => {
-      this.authReady = true
-      this.user = user
-    })
-  },
-  beforeUnmount() {
-    if (this.unsubscribeAuth) this.unsubscribeAuth()
-  },
   methods: {
     onMenuClick({ key }) {
       if (this.$route.path !== key) this.$router.push(key)
-    },
-    async login() {
-      try {
-        await signInWithPopup(auth, googleProvider)
-      } catch (err) {
-        // Closing the popup is not an error worth showing.
-        if (err && (err.code === 'auth/popup-closed-by-user' || err.code === 'auth/cancelled-popup-request')) return
-        message.error('로그인에 실패했어요: ' + (err && err.message ? err.message : String(err)))
-      }
-    },
-    async logout() {
-      try {
-        await signOut(auth)
-      } catch (err) {
-        message.error('로그아웃에 실패했어요: ' + (err && err.message ? err.message : String(err)))
-      }
     }
   }
 }
