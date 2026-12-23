@@ -1,17 +1,16 @@
 <template>
   <a-card class="post-detail">
-    <a-button type="link" class="back-link" @click="goBack">← 목록으로</a-button>
+    <router-link to="/board" class="back-link">← 목록으로</router-link>
 
-    <a-spin v-if="!session.ready || loading" />
-    <a-empty v-else-if="!session.user" description="게시판은 로그인 후 이용할 수 있어요." />
+    <a-skeleton v-if="loading" active />
     <a-alert v-else-if="loadError" type="error" :message="describeError(loadError)" show-icon />
     <a-empty v-else-if="!post" description="글을 찾을 수 없어요." />
 
     <template v-else>
-      <a-alert v-if="saveError" type="error" :message="describeError(saveError)" show-icon style="margin-bottom: 12px;" />
+      <a-alert v-if="saveError" type="error" :message="describeError(saveError)" show-icon class="error" />
 
       <template v-if="!editing">
-        <h2 class="title">{{ post.title || '(제목 없음)' }}</h2>
+        <h2 class="title">{{ titleOf(post) }}</h2>
         <div class="meta">{{ post.author }} · {{ timeText(post.createdAt) }}</div>
         <p class="post-content">{{ post.content }}</p>
         <div class="actions">
@@ -26,39 +25,48 @@
 
         <section class="comments">
           <h3 class="comments-title">댓글 {{ sortedComments.length }}</h3>
-          <a-alert v-if="commentError" type="error" :message="describeError(commentError)" show-icon style="margin-bottom: 12px;" />
-          <a-spin v-if="commentsLoading" />
+          <a-alert v-if="commentError" type="error" :message="describeError(commentError)" show-icon class="error" />
+          <a-skeleton v-if="commentsLoading" active :title="false" />
           <ul v-else-if="sortedComments.length > 0" class="comment-list">
             <li v-for="c in sortedComments" :key="c.id" class="comment">
               <div class="comment-head">
                 <span class="comment-author">{{ c.author }}</span>
                 <span class="comment-time">{{ timeText(c.createdAt) }}</span>
-                <a-button
+                <a-popconfirm
                   v-if="c.uid === session.user.uid"
-                  type="text"
-                  danger
-                  size="small"
-                  class="comment-delete"
-                  @click="removeComment(c)"
-                >삭제</a-button>
+                  title="이 댓글을 삭제할까요?"
+                  ok-text="삭제"
+                  cancel-text="취소"
+                  placement="topRight"
+                  @confirm="removeComment(c)"
+                >
+                  <a-button type="text" size="small" class="comment-delete">삭제</a-button>
+                </a-popconfirm>
               </div>
               <p class="comment-text">{{ c.text }}</p>
             </li>
           </ul>
           <p v-else-if="!commentError" class="comment-empty">아직 댓글이 없어요. 첫 댓글을 남겨보세요.</p>
           <div class="comment-form">
-            <a-textarea v-model:value="newComment" placeholder="댓글을 입력하세요" :rows="2" :maxlength="500" />
+            <a-textarea
+              v-model:value="newComment"
+              :placeholder="viewport.touch ? '댓글을 입력하세요' : '댓글을 입력하세요 (등록은 Ctrl+Enter)'"
+              aria-label="댓글"
+              :auto-size="{ minRows: 2, maxRows: 8 }"
+              :maxlength="MAX_COMMENT"
+              @keydown="(event) => isSubmitKey(event) && addComment()"
+            />
             <a-button type="primary" @click="addComment">등록</a-button>
           </div>
         </section>
       </template>
 
       <template v-else>
-        <a-input v-model:value="editTitle" placeholder="제목" class="edit-title" />
-        <a-textarea v-model:value="editContent" placeholder="내용" :rows="8" class="edit-content" />
+        <a-input v-model:value="editTitle" placeholder="제목" aria-label="제목" :maxlength="MAX_TITLE" class="edit-title" />
+        <a-textarea v-model:value="editContent" placeholder="내용" aria-label="내용" :maxlength="MAX_CONTENT" :auto-size="{ minRows: 8, maxRows: 24 }" class="edit-content" />
         <div class="actions">
-          <a-button type="primary" @click="saveEdit">저장</a-button>
-          <a-button @click="cancelEdit">취소</a-button>
+          <a-button type="primary" :disabled="!editTitle.trim()" @click="saveEdit">저장</a-button>
+          <a-button @click="editing = false">취소</a-button>
         </div>
       </template>
     </template>
@@ -80,8 +88,10 @@ import {
 import { session } from '../session'
 import { useLiveDoc, useLiveQuery } from '../live'
 import { useSave } from '../save'
-import { isLiked, likesOf, toggleLike } from '../posts'
+import { isLiked, likesOf, MAX_COMMENT, MAX_CONTENT, MAX_TITLE, titleOf, toggleLike } from '../posts'
+import { viewport } from '../viewport'
 import { describeError } from '../utils/errors'
+import { isSubmitKey } from '../utils/keys'
 import { timeText } from '../utils/time'
 
 export default {
@@ -94,8 +104,14 @@ export default {
     const comments = useLiveQuery(() => session.user && query(collection(db, 'posts', props.id, 'comments')))
     return {
       session,
+      viewport,
+      MAX_COMMENT,
+      MAX_CONTENT,
+      MAX_TITLE,
       describeError,
+      isSubmitKey,
       timeText,
+      titleOf,
       isLiked,
       likesOf,
       toggleLike,
@@ -143,16 +159,10 @@ export default {
     removeComment(comment) {
       this.save(deleteDoc(doc(db, 'posts', this.id, 'comments', comment.id)))
     },
-    goBack() {
-      this.$router.push('/board')
-    },
     startEdit() {
       this.editTitle = this.post.title || ''
       this.editContent = this.post.content || ''
       this.editing = true
-    },
-    cancelEdit() {
-      this.editing = false
     },
     async saveEdit() {
       const title = this.editTitle.trim()
@@ -177,35 +187,37 @@ export default {
 <style scoped>
 .post-detail {
   max-width: 800px;
-  margin: 40px auto 0;
-  text-align: left;
+  margin: 0 auto;
 }
 
 .back-link {
-  padding-left: 0;
-  margin-bottom: 8px;
+  display: inline-block;
+  margin-bottom: 12px;
+  color: var(--link);
+}
+
+.error {
+  margin-bottom: 12px;
 }
 
 .title {
   margin-bottom: 4px;
+  font-size: 22px;
 }
 
 .meta {
-  color: #888;
-  font-size: 13px;
   margin-bottom: 20px;
+  font-size: 13px;
+  color: var(--muted);
 }
 
 .post-content {
-  white-space: pre-wrap;
-  line-height: 1.6;
   margin-bottom: 20px;
+  line-height: 1.6;
+  white-space: pre-wrap;
 }
 
-.edit-title {
-  margin-bottom: 12px;
-}
-
+.edit-title,
 .edit-content {
   margin-bottom: 12px;
 }
@@ -223,19 +235,19 @@ export default {
 }
 
 .comments-title {
-  font-size: 16px;
   margin-bottom: 12px;
+  font-size: 16px;
 }
 
 .comment-list {
-  list-style: none;
   margin: 0 0 16px;
   padding: 0;
+  list-style: none;
 }
 
 .comment {
   padding: 10px 0;
-  border-bottom: 1px solid #f5f5f5;
+  border-bottom: 1px solid #f0f0f0;
 }
 
 .comment-head {
@@ -250,32 +262,45 @@ export default {
 }
 
 .comment-time {
-  color: #999;
+  color: var(--muted);
 }
 
 .comment-delete {
   margin-left: auto;
+  color: var(--danger);
 }
 
 .comment-text {
   margin: 4px 0 0;
-  white-space: pre-wrap;
   line-height: 1.5;
+  white-space: pre-wrap;
 }
 
 .comment-empty {
-  color: #999;
-  font-size: 14px;
   margin-bottom: 16px;
+  color: var(--muted);
 }
 
 .comment-form {
   display: flex;
-  gap: 8px;
   align-items: flex-end;
+  gap: 8px;
 }
 
-.comment-form :deep(textarea) {
-  flex: 1;
+@media (pointer: coarse) {
+  .back-link {
+    padding: 8px 8px 8px 0;
+    margin: -8px 0 4px;
+  }
+
+  .actions > .ant-btn,
+  .comment-form > .ant-btn {
+    height: 44px;
+  }
+
+  .comment-delete {
+    height: 36px;
+    padding: 0 12px;
+  }
 }
 </style>

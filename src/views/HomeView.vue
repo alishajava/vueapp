@@ -1,22 +1,29 @@
 <template>
-  <div>
-    <HelloWorld msg="당신의 Vue.js 앱에 오신 것을 환영합니다"/>
+  <div class="home">
+    <HomeGreeting/>
     <HomeHighlights/>
     <TodoStats/>
   </div>
 </template>
 
 <script>
-import HelloWorld from '../components/HelloWorld.vue'
+import HomeGreeting from '../components/HomeGreeting.vue'
 import HomeHighlights from '../components/HomeHighlights.vue'
 import TodoStats from '../components/TodoStats.vue'
 
 export default {
   name: 'HomeView',
   components: {
-    HelloWorld,
+    HomeGreeting,
     HomeHighlights,
     TodoStats
   }
 }
 </script>
+
+<style scoped>
+.home {
+  max-width: 1300px;
+  margin: 0 auto;
+}
+</style>

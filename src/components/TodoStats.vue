@@ -1,27 +1,26 @@
 <template>
-  <a-card class="todo-stats" title="할 일 통계">
-    <a-empty v-if="session.ready && !session.user" description="로그인하면 통계를 볼 수 있어요." />
-    <a-skeleton v-else-if="!session.ready || loading" active :title="false" :paragraph="{ rows: 6 }" />
+  <a-card class="todo-stats" title="할 일 통계" size="small">
+    <a-skeleton v-if="loading" active :title="false" :paragraph="{ rows: 8 }" />
     <a-alert v-else-if="error" type="error" :message="describeError(error)" show-icon />
-    <a-empty v-else-if="todos.length === 0" description="아직 통계를 낼 데이터가 없어요. 할 일을 추가해보세요." />
+    <p v-else-if="todos.length === 0" class="empty">할 일을 추가하면 여기에 통계가 보여요.</p>
 
     <div v-else class="charts">
       <div class="chart-box chart-box-doughnut">
-        <h4>완료 현황</h4>
+        <h3>완료 현황 <span class="detail">{{ doneText }}</span></h3>
         <div class="chart-canvas">
-          <Doughnut :data="statusChartData" :options="doughnutOptions" />
+          <Doughnut :data="statusChartData" :options="doughnutOptions" :aria-label="`완료 현황: ${doneText}`" />
         </div>
       </div>
       <div class="chart-box">
-        <h4>날짜별 등록 개수</h4>
+        <h3>날짜별 등록 개수</h3>
         <div class="chart-canvas">
-          <Bar :data="dailyChartData" :options="barOptions" />
+          <Bar :data="dailyChartData" :options="barOptions" aria-label="날짜별 등록 개수 막대그래프" />
         </div>
       </div>
       <div class="chart-box">
-        <h4>날짜별 완료/미완료 현황 (피벗)</h4>
+        <h3>날짜별 완료/미완료 현황 (피벗)</h3>
         <div class="chart-canvas">
-          <Bar :data="pivotChartData" :options="pivotOptions" />
+          <Bar :data="pivotChartData" :options="pivotOptions" aria-label="날짜별 완료와 미완료 누적 막대그래프" />
         </div>
       </div>
     </div>
@@ -39,9 +38,8 @@ import {
   Tooltip,
   Legend
 } from 'chart.js'
-import { session } from '../session'
 import { useMyTodos } from '../live'
-import { localDateString } from '../utils/due'
+import { localDateString, shortDate } from '../utils/due'
 import { describeError } from '../utils/errors'
 
 ChartJS.register(ArcElement, BarElement, CategoryScale, LinearScale, Tooltip, Legend)
@@ -51,34 +49,35 @@ export default {
   components: { Doughnut, Bar },
   setup() {
     const { data: todos, loading, error } = useMyTodos()
-    return { session, describeError, todos, loading, error }
+    return { describeError, todos, loading, error }
   },
   data() {
+    const legend = { align: 'end', labels: { boxWidth: 12, boxHeight: 12, padding: 8 } }
+    const scales = (stacked) => ({
+      // Short dates below the bars; the tooltip still shows the full one.
+      x: { stacked, ticks: { maxRotation: 0, callback(value) { return shortDate(this.getLabelForValue(value)) } } },
+      y: { stacked, beginAtZero: true, ticks: { precision: 0, maxTicksLimit: 6 } }
+    })
+    const fill = { responsive: true, maintainAspectRatio: false }
     return {
-      doughnutOptions: { responsive: true, maintainAspectRatio: false },
-      barOptions: {
-        responsive: true,
-        maintainAspectRatio: false,
-        scales: { y: { beginAtZero: true, ticks: { precision: 0 } } }
-      },
-      pivotOptions: {
-        responsive: true,
-        maintainAspectRatio: false,
-        scales: {
-          x: { stacked: true },
-          y: { stacked: true, beginAtZero: true, ticks: { precision: 0 } }
-        }
-      }
+      doughnutOptions: { ...fill, plugins: { legend: { position: 'right', labels: legend.labels } } },
+      barOptions: { ...fill, scales: scales(false), plugins: { legend: { display: false } } },
+      pivotOptions: { ...fill, scales: scales(true), plugins: { legend } }
     }
   },
   computed: {
+    doneCount() {
+      return this.todos.filter(todo => todo.done).length
+    },
+    doneText() {
+      const total = this.todos.length
+      return `${total}개 중 ${this.doneCount}개 완료 (${Math.round((this.doneCount / total) * 100)}%)`
+    },
     statusChartData() {
-      const done = this.todos.filter(t => t.done).length
-      const remaining = this.todos.length - done
       return {
         labels: ['완료', '미완료'],
         datasets: [{
-          data: [done, remaining],
+          data: [this.doneCount, this.todos.length - this.doneCount],
           backgroundColor: ['#42b983', '#e0e0e0']
         }]
       }
@@ -125,16 +124,19 @@ export default {
 
 <style scoped>
 .todo-stats {
-  max-width: 1300px;
-  margin: 24px auto 0;
-  text-align: left;
+  margin-top: 16px;
+}
+
+.empty {
+  margin: 0;
+  padding: 6px 0;
+  color: var(--muted);
 }
 
 .charts {
   display: flex;
   flex-wrap: wrap;
-  row-gap: 16px;
-  column-gap: 24px;
+  gap: 8px 24px;
 }
 
 .chart-box {
@@ -144,22 +146,36 @@ export default {
 
 .chart-box-doughnut {
   flex: 0 0 100%;
-  width: 100%;
 }
 
 .chart-box-doughnut .chart-canvas {
-  max-width: 260px;
+  max-width: 320px;
   margin: 0 auto;
 }
 
-.chart-box h4 {
-  margin: 0 0 8px;
+.chart-box h3 {
+  margin: 0 0 4px;
   font-size: 14px;
-  color: #555;
+  font-weight: 500;
+}
+
+.detail {
+  margin-left: 4px;
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--muted);
 }
 
 .chart-canvas {
   position: relative;
   height: 180px;
+}
+
+/* On a computer everything on the home page has to be visible without scrolling,
+   so the two rows of charts share whatever height the rest of the page leaves. */
+@media (min-width: 992px) {
+  .chart-canvas {
+    height: clamp(100px, calc((100vh - 440px) / 2), 200px);
+  }
 }
 </style>
