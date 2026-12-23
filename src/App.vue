@@ -77,6 +77,12 @@ export default {
       return this.$route.path.startsWith('/board') ? '/board' : this.$route.path
     }
   },
+  watch: {
+    // A menu left open would otherwise come back by itself when a tablet is turned and turned back.
+    'viewport.compact'() {
+      this.drawerOpen = false
+    }
+  },
   mounted() {
     window.addEventListener('online', () => { this.offline = false })
     window.addEventListener('offline', () => { this.offline = true })

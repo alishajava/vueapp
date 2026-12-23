@@ -1,5 +1,5 @@
 <template>
-  <div>
+  <div class="home">
     <HomeGreeting/>
     <HomeHighlights/>
     <TodoStats/>
@@ -20,3 +20,10 @@ export default {
   }
 }
 </script>
+
+<style scoped>
+.home {
+  max-width: 1300px;
+  margin: 0 auto;
+}
+</style>
