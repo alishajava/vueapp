@@ -7,6 +7,12 @@ export function localDateString(date) {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
 }
 
+// '2026-12-05' -> '12/5'
+export function shortDate(dateString) {
+  const [, month, day] = dateString.split('-')
+  return `${Number(month)}/${Number(day)}`
+}
+
 // Checked every minute, so a page left open past midnight stays right.
 export const today = ref(localDateString(new Date()))
 setInterval(() => { today.value = localDateString(new Date()) }, 60000)
